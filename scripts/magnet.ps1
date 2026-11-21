@@ -1,7 +1,6 @@
 # scripts/magnet.ps1
-# Script do PC virtual: recebe um Magnet e adiciona ao qBittorrent
-# com a opção de download sequencial ativada.
-# Não imprime o Magnet nos logs, pois o link pode conter passkeys.
+# Recebe um Magnet e envia ao qBittorrent em modo sequencial.
+# Não imprime o link nos logs.
 
 [CmdletBinding()]
 param(
@@ -12,7 +11,10 @@ param(
 $ErrorActionPreference = "Stop"
 
 try {
-    if ($MagnetLink -notmatch '(?i)^magnet:\?.*(?:&|^)xt=') {
+    $MagnetLink = $MagnetLink.Trim()
+
+    # Aceita xt= como primeiro parâmetro ou depois de outros parâmetros (&xt=).
+    if ($MagnetLink -notmatch '(?i)^magnet:\?(?:xt=|[^#\s]*&xt=)') {
         throw "O valor recebido não parece ser um link Magnet válido."
     }
 
@@ -36,9 +38,6 @@ try {
     }
 
     Write-Host "qBittorrent encontrado. Enviando Magnet com modo sequencial."
-
-    # O qBittorrent recebe o link diretamente; não é necessário abrir o Chrome
-    # nem simular cliques na janela de confirmação.
     $arguments = @("--skip-dialog=true", "--sequential", $MagnetLink)
     $process = Start-Process -FilePath $qb -ArgumentList $arguments -PassThru
 
