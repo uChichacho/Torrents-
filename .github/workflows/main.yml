@@ -15,6 +15,7 @@ on:
         type: string
 permissions:
   contents: read
+  issues: write
 
 jobs:
   build:
@@ -344,33 +345,6 @@ jobs:
 
           Write-Host "Etapa de envio do Magnet finalizada. Consulte as mensagens acima para confirmar o resultado."
 
-      - name: Start self-managed qBittorrent and Cloudflare bridge
-        id: qbittorrent_bridge
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $bridgeScript = Join-Path $env:GITHUB_WORKSPACE "scripts\qbittorrent-bridge.ps1"
-          if (-not (Test-Path -LiteralPath $bridgeScript)) {
-            throw "Não encontrei .\scripts\qbittorrent-bridge.ps1 no repositório."
-          }
-
-          # Toda a configuração do Cloudflare, autenticação, supervisão e log fica
-          # dentro do qbittorrent-bridge.ps1. O main apenas inicia o script.
-          & $bridgeScript
-          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
-            throw "O script qbittorrent-bridge.ps1 retornou código $LASTEXITCODE."
-          }
-
-      - name: Publish direct qBittorrent connection for Telegram bot
-        if: ${{ steps.qbittorrent_bridge.outcome == 'success' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: qbittorrent-bridge
-          path: ${{ runner.temp }}\qbittorrent-bridge-runtime.json
-          if-no-files-found: error
-          retention-days: 1
-
       - name: Wait for MEGAsync macro configuration
         id: wait_megasync
         continue-on-error: true
@@ -412,45 +386,35 @@ jobs:
             throw "Tempo limite de 10 minutos atingido aguardando o macro do MEGAsync."
           }
 
-      - name: Keep MEGAsync running for the remaining workflow time
-        id: keep_megasync
+      - name: Start GitHub Issue inbox for qBittorrent and keep MEGAsync running
+        id: qbittorrent_inbox
         continue-on-error: true
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_API_URL: ${{ github.api_url }}
         run: |
           $ErrorActionPreference = "Stop"
-          $end = (Get-Date).AddMinutes(330)
-
-          Write-Host "MEGAsync permanecerá em execução para sincronizar $env:SOURCE_PATH com a raiz / do MEGA."
-          Write-Host "O limite total do job continua em 6 horas."
-
-          while ((Get-Date) -lt $end) {
-            $mega = Get-Process -Name "MEGAsync" -ErrorAction SilentlyContinue
-            if ($mega) {
-              Write-Host "MEGAsync ativo. PID(s): $($mega.Id -join ', ')"
-            }
-            else {
-              Write-Warning "MEGAsync não está em execução neste momento."
-            }
-            $logFile = "C:\CloudSync\logs\megasync-macro.log"
-            if (Test-Path -LiteralPath $logFile) {
-              Get-Content -LiteralPath $logFile -Tail 8 -ErrorAction SilentlyContinue
-            }
-            Start-Sleep -Seconds 30
+          $scriptPath = Join-Path $env:GITHUB_WORKSPACE "scripts\qbittorrent-bridge.ps1"
+          if (-not (Test-Path -LiteralPath $scriptPath)) {
+            throw "Não encontrei .\scripts\qbittorrent-bridge.ps1 no repositório."
+          }
+          & $scriptPath -RunInbox -DurationMinutes 330
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+            throw "O script qbittorrent-bridge.ps1 retornou código $LASTEXITCODE."
           }
 
-          Write-Host "Tempo de execução do job encerrado."
-
-      - name: Upload qBittorrent and Cloudflare diagnostics
+      - name: Upload qBittorrent inbox diagnostics
         id: upload_qbittorrent_diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: qbittorrent-bridge-diagnostics-${{ github.run_id }}
+          name: qbittorrent-inbox-diagnostics-${{ github.run_id }}
           path: |
             C:\CloudSync\logs\qbittorrent-bridge.log
             C:\CloudSync\logs\qbittorrent-bridge.log.1
-            C:\CloudSync\logs\cloudflared-*-stdout.log
-            C:\CloudSync\logs\cloudflared-*-stderr.log
           if-no-files-found: warn
           retention-days: 7
           compression-level: 6
@@ -466,10 +430,10 @@ jobs:
           SCHEDULE_OUTCOME: ${{ steps.schedule_macro.outcome }}
           QBITTORRENT_OUTCOME: ${{ steps.start_qbittorrent.outcome }}
           MAGNET_OUTCOME: ${{ steps.add_magnet.outcome }}
-          BRIDGE_OUTCOME: ${{ steps.qbittorrent_bridge.outcome }}
+          INBOX_OUTCOME: ${{ steps.qbittorrent_inbox.outcome }}
           MEGASYNC_WAIT_OUTCOME: ${{ steps.wait_megasync.outcome }}
-          MEGASYNC_KEEP_OUTCOME: ${{ steps.keep_megasync.outcome }}
-          BRIDGE_LOGS_OUTCOME: ${{ steps.upload_qbittorrent_diagnostics.outcome }}
+          MEGASYNC_KEEP_OUTCOME: ${{ steps.qbittorrent_inbox.outcome }}
+          INBOX_LOGS_OUTCOME: ${{ steps.upload_qbittorrent_diagnostics.outcome }}
         run: |
           $results = [ordered]@{
             "Checkout repository" = $env:CHECKOUT_OUTCOME
@@ -479,10 +443,10 @@ jobs:
             "Agendamento do macro MEGAsync" = $env:SCHEDULE_OUTCOME
             "Inicialização do qBittorrent" = $env:QBITTORRENT_OUTCOME
             "Envio do Magnet" = $env:MAGNET_OUTCOME
-            "Ponte direta qBittorrent/Cloudflare" = $env:BRIDGE_OUTCOME
+            "Caixa de entrada GitHub/qBittorrent" = $env:INBOX_OUTCOME
             "Verificação do macro MEGAsync" = $env:MEGASYNC_WAIT_OUTCOME
-            "Permanência do MEGAsync" = $env:MEGASYNC_KEEP_OUTCOME
-            "Upload dos logs da ponte" = $env:BRIDGE_LOGS_OUTCOME
+            "Permanência do MEGAsync + consulta de Magnets" = $env:MEGASYNC_KEEP_OUTCOME
+            "Upload dos logs da caixa de entrada" = $env:INBOX_LOGS_OUTCOME
           }
 
           Write-Host "========== RESUMO DAS ETAPAS =========="
