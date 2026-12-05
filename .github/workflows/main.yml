@@ -355,8 +355,15 @@ jobs:
             throw "Não encontrei .\scripts\qbittorrent-bridge.ps1 no repositório."
           }
 
-          # Token aleatório por execução. A URL e o token serão entregues ao bot
-          # em um artifact privado do próprio workflow.
+          New-Item -ItemType Directory -Force -Path "C:\CloudSync\logs" | Out-Null
+          $bridgeLog = "C:\CloudSync\logs\qbittorrent-bridge.log"
+          $bridgeStdout = "C:\CloudSync\logs\qbittorrent-bridge-stdout.log"
+          $bridgeStderr = "C:\CloudSync\logs\qbittorrent-bridge-stderr.log"
+          $cloudflared = Join-Path $env:RUNNER_TEMP "cloudflared.exe"
+          $cloudflaredLog = Join-Path $env:RUNNER_TEMP "cloudflared.log"
+          $cloudflaredError = Join-Path $env:RUNNER_TEMP "cloudflared-error.log"
+
+          # Token aleatório por execução. Nunca é gravado no log.
           $tokenBytes = New-Object byte[] 32
           $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
           $rng.GetBytes($tokenBytes)
@@ -364,14 +371,38 @@ jobs:
           $bridgeToken = [Convert]::ToHexString($tokenBytes)
           $env:QB_BRIDGE_TOKEN = $bridgeToken
 
+          Remove-Item -LiteralPath $bridgeLog,$bridgeStdout,$bridgeStderr -Force -ErrorAction SilentlyContinue
           $bridgeProcess = Start-Process -FilePath "pwsh.exe" `
             -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $bridgeScript) `
-            -WindowStyle Hidden -PassThru
-          Write-Host "Ponte local iniciada. PID: $($bridgeProcess.Id)"
+            -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput $bridgeStdout `
+            -RedirectStandardError $bridgeStderr
+          Write-Host "Ponte local iniciada. PID: $($bridgeProcess.Id). Aguardando resposta HTTP..."
 
-          $cloudflared = Join-Path $env:RUNNER_TEMP "cloudflared.exe"
-          $cloudflaredLog = Join-Path $env:RUNNER_TEMP "cloudflared.log"
-          $cloudflaredError = Join-Path $env:RUNNER_TEMP "cloudflared-error.log"
+          # Não basta o processo existir: a ponte precisa responder de verdade.
+          $localReady = $false
+          $localDeadline = (Get-Date).AddSeconds(25)
+          while ((Get-Date) -lt $localDeadline -and -not $localReady) {
+            if ($bridgeProcess.HasExited) {
+              Write-Host "A ponte encerrou durante a inicialização. Código: $($bridgeProcess.ExitCode)"
+              if (Test-Path $bridgeLog) { Get-Content $bridgeLog -Tail 80 }
+              if (Test-Path $bridgeStderr) { Get-Content $bridgeStderr -Tail 80 }
+              throw "O processo da ponte qBittorrent encerrou antes de ficar disponível."
+            }
+            try {
+              $health = Invoke-RestMethod -Uri "http://127.0.0.1:8765/health" -TimeoutSec 3
+              $localReady = [bool]$health.ok
+            } catch {
+              Start-Sleep -Seconds 1
+            }
+          }
+          if (-not $localReady) {
+            if (Test-Path $bridgeLog) { Get-Content $bridgeLog -Tail 80 }
+            if (Test-Path $bridgeStderr) { Get-Content $bridgeStderr -Tail 80 }
+            throw "A ponte qBittorrent não respondeu em http://127.0.0.1:8765/health."
+          }
+          Write-Host "Ponte local validada por HTTP."
+
           Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -OutFile $cloudflared
           if (-not (Test-Path -LiteralPath $cloudflared)) { throw "Não foi possível baixar o Cloudflare Tunnel." }
 
@@ -385,6 +416,11 @@ jobs:
           $publicUrl = $null
           $deadline = (Get-Date).AddSeconds(120)
           while ((Get-Date) -lt $deadline -and -not $publicUrl) {
+            if ($tunnel.HasExited) {
+              Write-Host "Cloudflare encerrou durante a inicialização. Código: $($tunnel.ExitCode)"
+              if (Test-Path $cloudflaredError) { Get-Content $cloudflaredError -Tail 80 }
+              throw "O processo cloudflared encerrou antes de fornecer o endereço."
+            }
             foreach ($logPath in @($cloudflaredLog, $cloudflaredError)) {
               if (Test-Path -LiteralPath $logPath) {
                 $match = Select-String -LiteralPath $logPath -Pattern 'https://[a-z0-9-]+\.trycloudflare\.com' -AllMatches |
@@ -396,8 +432,27 @@ jobs:
           }
 
           if (-not $publicUrl) {
-            if (Test-Path -LiteralPath $cloudflaredError) { Get-Content $cloudflaredError -Tail 40 }
+            if (Test-Path $cloudflaredError) { Get-Content $cloudflaredError -Tail 80 }
             throw "O Cloudflare Tunnel não forneceu um endereço em 120 segundos."
+          }
+
+          # Confirma que a URL pública realmente alcança a ponte local antes de publicá-la.
+          $publicReady = $false
+          $publicDeadline = (Get-Date).AddSeconds(30)
+          while ((Get-Date) -lt $publicDeadline -and -not $publicReady) {
+            if ($tunnel.HasExited -or $bridgeProcess.HasExited) { break }
+            try {
+              $health = Invoke-RestMethod -Uri ($publicUrl + "/health") -TimeoutSec 8
+              $publicReady = [bool]$health.ok
+            } catch {
+              Start-Sleep -Seconds 2
+            }
+          }
+          if (-not $publicReady) {
+            if (Test-Path $bridgeLog) { Get-Content $bridgeLog -Tail 80 }
+            if (Test-Path $bridgeStderr) { Get-Content $bridgeStderr -Tail 80 }
+            if (Test-Path $cloudflaredError) { Get-Content $cloudflaredError -Tail 80 }
+            throw "O endereço Cloudflare foi criado, mas não conseguiu alcançar a ponte qBittorrent."
           }
 
           $runtime = [ordered]@{
@@ -408,7 +463,7 @@ jobs:
           }
           $runtimePath = Join-Path $env:RUNNER_TEMP "qbittorrent-bridge-runtime.json"
           $runtime | ConvertTo-Json -Compress | Set-Content -LiteralPath $runtimePath -Encoding UTF8
-          Write-Host "Conexão direta do qBittorrent pronta."
+          Write-Host "Conexão direta do qBittorrent validada local e publicamente."
           "bridge_url=$publicUrl" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Publish direct qBittorrent connection for Telegram bot
@@ -483,11 +538,25 @@ jobs:
             $tunnel = Get-Process -Name "cloudflared" -ErrorAction SilentlyContinue
             if (-not $tunnel) {
               Write-Warning "Cloudflare Tunnel não está em execução; novos Magnet podem ficar indisponíveis."
+              $cloudflaredError = Join-Path $env:RUNNER_TEMP "cloudflared-error.log"
+              if (Test-Path $cloudflaredError) { Get-Content $cloudflaredError -Tail 30 }
             }
             $bridge = Get-CimInstance Win32_Process -Filter "Name = 'pwsh.exe'" -ErrorAction SilentlyContinue |
               Where-Object { $_.CommandLine -like '*qbittorrent-bridge.ps1*' }
             if (-not $bridge) {
               Write-Warning "Ponte direta do qBittorrent não está em execução."
+              $bridgeLog = "C:\CloudSync\logs\qbittorrent-bridge.log"
+              $bridgeStderr = "C:\CloudSync\logs\qbittorrent-bridge-stderr.log"
+              if (Test-Path $bridgeLog) { Get-Content $bridgeLog -Tail 40 }
+              if (Test-Path $bridgeStderr) { Get-Content $bridgeStderr -Tail 40 }
+            }
+            else {
+              try {
+                $health = Invoke-RestMethod -Uri "http://127.0.0.1:8765/health" -TimeoutSec 3
+                if (-not $health.ok) { Write-Warning "A ponte existe, mas não confirmou saúde HTTP." }
+              } catch {
+                Write-Warning "A ponte qBittorrent não respondeu ao teste HTTP: $($_.Exception.Message)"
+              }
             }
 
             $logFile = "C:\CloudSync\logs\megasync-macro.log"
@@ -510,6 +579,7 @@ jobs:
           SCHEDULE_OUTCOME: ${{ steps.schedule_macro.outcome }}
           QBITTORRENT_OUTCOME: ${{ steps.start_qbittorrent.outcome }}
           MAGNET_OUTCOME: ${{ steps.add_magnet.outcome }}
+          BRIDGE_OUTCOME: ${{ steps.qbittorrent_bridge.outcome }}
           MEGASYNC_WAIT_OUTCOME: ${{ steps.wait_megasync.outcome }}
           MEGASYNC_KEEP_OUTCOME: ${{ steps.keep_megasync.outcome }}
         run: |
@@ -521,6 +591,7 @@ jobs:
             "Agendamento do macro MEGAsync" = $env:SCHEDULE_OUTCOME
             "Inicialização do qBittorrent" = $env:QBITTORRENT_OUTCOME
             "Envio do Magnet" = $env:MAGNET_OUTCOME
+            "Ponte direta qBittorrent/Cloudflare" = $env:BRIDGE_OUTCOME
             "Verificação do macro MEGAsync" = $env:MEGASYNC_WAIT_OUTCOME
             "Permanência do MEGAsync" = $env:MEGASYNC_KEEP_OUTCOME
           }
