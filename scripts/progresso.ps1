@@ -6,6 +6,9 @@ $apiBase='http://127.0.0.1:8080/api/v2'
 $stateDir='C:\CloudSync\logs'
 $stateFile=Join-Path $stateDir 'telegram-download-progress.json'
 $logFile=Join-Path $stateDir 'progresso.log'
+$heartbeatFile=Join-Path $stateDir 'progresso-heartbeat.json'
+$lockFile=Join-Path $stateDir 'progresso-monitor.lock'
+$script:monitorLock=$null
 $script:lastApiErrorLog=[DateTime]::MinValue
 $script:lastAuthAttempt=[DateTime]::MinValue
 $script:webSession=$null
@@ -14,11 +17,20 @@ New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
 function Log([string]$m){
     try{Add-Content -LiteralPath $logFile -Value "$(Get-Date -Format o) $m" -Encoding UTF8}catch{}
 }
+function Write-Heartbeat {
+    try{
+        $payload=@{pid=$PID;timestamp_utc=[DateTime]::UtcNow.ToString('o')}|ConvertTo-Json -Compress
+        $tmp=$heartbeatFile+'.tmp'
+        Set-Content -LiteralPath $tmp -Value $payload -Encoding UTF8
+        Move-Item -LiteralPath $tmp -Destination $heartbeatFile -Force
+    }catch{Log "Falha ao atualizar heartbeat: $($_.Exception.Message)"}
+}
 function Telegram([string]$method,[hashtable]$body){
     $uri="https://api.telegram.org/bot$($env:TELEGRAM_BOT_TOKEN)/$method"
     $jsonBody=$body|ConvertTo-Json -Depth 8 -Compress
     for($attempt=0;$attempt -lt 3;$attempt++){
         try{
+            Write-Heartbeat
             return Invoke-RestMethod -Uri $uri -Method Post -ContentType 'application/json' -Body $jsonBody -TimeoutSec 20
         }catch{
             $detail=[string]$_.Exception.Message
@@ -28,6 +40,7 @@ function Telegram([string]$method,[hashtable]$body){
             if($retryAfter -gt 0 -and $attempt -lt 2){
                 Log "Limite temporário do Telegram em $method; aguardando ${retryAfter}s antes de repetir."
                 Start-Sleep -Seconds ([Math]::Min(30,$retryAfter))
+                Write-Heartbeat
                 continue
             }
             throw
@@ -200,6 +213,13 @@ function Send-CompletedMessage([string]$name,[long]$size,[double]$seconds){
 function Is-Completed($torrent,[double]$pct){
     return ($pct -ge 99.999 -or [string]$torrent.state -match '^(uploading|stalledUP|queuedUP|pausedUP|completed|forcedUP)$')
 }
+try{
+    $script:monitorLock=[System.IO.File]::Open($lockFile,[System.IO.FileMode]::OpenOrCreate,[System.IO.FileAccess]::ReadWrite,[System.IO.FileShare]::None)
+}catch{
+    Log 'Outra instância do monitor de progresso já possui o bloqueio; esta instância será encerrada.'
+    exit 0
+}
+
 if([string]::IsNullOrWhiteSpace($env:TELEGRAM_BOT_TOKEN) -or [string]::IsNullOrWhiteSpace($env:TELEGRAM_CHAT_ID)){
     Log 'Token/chat_id ausente; encerrando.';exit 2
 }
@@ -214,8 +234,11 @@ foreach($t in $initial){
     $size=Get-TotalBytes $t;$downloaded=Get-DownloadedBytes $t;$done=Is-Completed $t $pct
     if(-not $script:state.torrents.ContainsKey($hash)){
         if($done){
-            # Torrent concluído antes do monitor iniciar: não gera notificação retroativa.
-            $script:state.torrents[$hash]=@{completed=$true;notified=$true;name=$name;size=$size;start_time=$null;message_id=$null}
+            # Se o monitor iniciar depois de um download rápido, ainda envia a notificação final.
+            $started=Get-StartTime $t;$elapsed=Get-ElapsedSeconds $t $started
+            try{Send-CompletedMessage $name $size $elapsed;Log "Torrent já concluído quando o monitor iniciou: $name hash=$hash"}
+            catch{Log "Falha ao notificar torrent já concluído $name : $($_.Exception.Message)"}
+            $script:state.torrents[$hash]=@{completed=$true;notified=$true;name=$name;size=$size;start_time=$started.ToString('o');message_id=$null}
         }else{
             try{
                 $started=Get-StartTime $t;$elapsed=Get-ElapsedSeconds $t $started
@@ -228,9 +251,11 @@ foreach($t in $initial){
 }
 Save-State
 $deadline=(Get-Date).AddMinutes($DurationMinutes)
-Log "Monitor autenticado iniciado antes do Magnet; poll=${PollSeconds}s; duration=${DurationMinutes}min"
+Log "Monitor autenticado iniciado; poll=${PollSeconds}s; duration=${DurationMinutes}min; pid=$PID"
+Write-Heartbeat
 while((Get-Date) -lt $deadline){
     $items=Get-Torrents
+    Write-Heartbeat
     foreach($t in $items){
         $hash=[string]$t.hash;if(-not $hash){continue}
         $name=[string]$t.name;$pct=[Math]::Max(0,[Math]::Min(100,[double]$t.progress*100))
@@ -291,3 +316,5 @@ while((Get-Date) -lt $deadline){
     Start-Sleep -Seconds ([Math]::Max(1,[Math]::Min(10,$PollSeconds)))
 }
 Log 'Monitor encerrado por limite de duração.'
+Write-Heartbeat
+try{if($script:monitorLock){$script:monitorLock.Dispose()}}catch{}

@@ -109,6 +109,71 @@ function Process-InboxComment {
         try { Set-CommentProcessed $IssueNumber $Comment.id 'failed' } catch { Write-BridgeLog ERROR 'INBOX_MARK_FAILED' "comment_id=$($Comment.id); error=$($_.Exception.Message)" }
     }
 }
+
+function Start-ProgressMonitor {
+    $progressPath=Join-Path $PSScriptRoot 'progresso.ps1'
+    if(-not (Test-Path -LiteralPath $progressPath)){
+        Write-BridgeLog ERROR 'PROGRESS_SCRIPT_MISSING' "Arquivo não encontrado: $progressPath"
+        return $false
+    }
+    foreach($name in @('TELEGRAM_BOT_TOKEN','TELEGRAM_CHAT_ID','QBITTORRENT_WEBUI_USERNAME','QBITTORRENT_WEBUI_PASSWORD')){
+        if([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))){
+            Write-BridgeLog ERROR 'PROGRESS_ENV_MISSING' "Variável obrigatória ausente: $name"
+            return $false
+        }
+    }
+    $pwsh=Join-Path $PSHOME 'pwsh.exe'
+    if(-not (Test-Path -LiteralPath $pwsh)){$pwsh=(Get-Command pwsh.exe -ErrorAction Stop).Source}
+    $out=Join-Path $script:LogDir 'progresso-stdout.log'
+    $err=Join-Path $script:LogDir 'progresso-stderr.log'
+    $progressArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',$progressPath,'-DurationMinutes',[string]($DurationMinutes+15),'-PollSeconds','1')
+    $proc=Start-Process -FilePath $pwsh -ArgumentList $progressArgs -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+    $script:ProgressProcess=$proc
+    $script:ProgressStartedAt=Get-Date
+    Write-BridgeLog INFO 'PROGRESS_MONITOR_STARTED' "pid=$($proc.Id); watchdog=10s; stale_after=75s; script=$progressPath"
+    return $true
+}
+function Ensure-ProgressMonitor {
+    $now=Get-Date
+    $proc=$script:ProgressProcess
+    $running=$false
+    if($proc){try{$proc.Refresh();$running=(-not $proc.HasExited)}catch{$running=$false}}
+    $heartbeatFresh=$false
+    $heartbeatPath=Join-Path $script:LogDir 'progresso-heartbeat.json'
+    if(Test-Path -LiteralPath $heartbeatPath){
+        try{
+            $hb=Get-Content -LiteralPath $heartbeatPath -Raw | ConvertFrom-Json
+            $stamp=[DateTime]::Parse([string]$hb.timestamp_utc).ToUniversalTime()
+            $heartbeatFresh=([DateTime]::UtcNow-$stamp).TotalSeconds -le 75
+            if($heartbeatFresh -and -not $running -and [int]$hb.pid -gt 0){
+                $heartbeatProcess=Get-Process -Id ([int]$hb.pid) -ErrorAction SilentlyContinue
+                $heartbeatCommand=$null
+                try{$heartbeatCommand=(Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$hb.pid)" -ErrorAction Stop).CommandLine}catch{}
+                if($heartbeatProcess -and $heartbeatProcess.ProcessName -match '^(pwsh|powershell)$' -and $heartbeatCommand -match '(?i)progresso\.ps1'){
+                    $proc=$heartbeatProcess;$script:ProgressProcess=$heartbeatProcess;$running=$true
+                }
+            }
+        }catch{$heartbeatFresh=$false}
+    }
+    if($running -and $heartbeatFresh){return}
+    if($script:ProgressStartedAt -and ($now-$script:ProgressStartedAt).TotalSeconds -lt 45){return}
+    if($script:LastProgressRestart -and ($now-$script:LastProgressRestart).TotalSeconds -lt 15){return}
+    if($running -and -not $heartbeatFresh){
+        Write-BridgeLog WARN 'PROGRESS_MONITOR_STALE' "pid=$($proc.Id); heartbeat ausente ou antigo; reiniciando monitor."
+        try{Stop-Process -Id $proc.Id -Force -ErrorAction Stop}catch{}
+        try{$proc.WaitForExit(3000)|Out-Null}catch{}
+    }elseif($proc){
+        Write-BridgeLog WARN 'PROGRESS_MONITOR_EXITED' "pid=$($proc.Id); monitor encerrou; reiniciando."
+    }else{
+        Write-BridgeLog INFO 'PROGRESS_MONITOR_BOOTSTRAP' 'Iniciando monitor de progresso sob supervisão do serviço persistente.'
+    }
+    $script:LastProgressRestart=$now
+    $script:ProgressStartedAt=$null
+    $script:ProgressProcess=$null
+    try{[void](Start-ProgressMonitor)}
+    catch{Write-BridgeLog ERROR 'PROGRESS_MONITOR_RESTART_FAILED' "error=$($_.Exception.Message)"}
+}
+
 function Start-Inbox {
     if(-not $RunInbox){throw 'Use -RunInbox para iniciar o consumidor da caixa de entrada.'}
     if([string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)){throw 'GITHUB_TOKEN não foi fornecido ao script.'}
@@ -119,7 +184,14 @@ function Start-Inbox {
     # Captura também comentários enviados durante a espera do macro do MEGAsync.
     $lastSeenUtc=[DateTime]::UtcNow.AddMinutes(-30)
     Write-BridgeLog INFO 'INBOX_SERVICE_START' "run_id=$env:GITHUB_RUN_ID; issue=$issue; poll_seconds=$PollSeconds; duration_minutes=$DurationMinutes; qBittorrent_pids=$(@($qb|% Id) -join ',')"
+    $script:ProgressProcess=$null;$script:ProgressStartedAt=$null;$script:LastProgressRestart=$null
+    Ensure-ProgressMonitor
+    $lastProgressWatchdog=Get-Date
     while((Get-Date) -lt $end){
+        if(((Get-Date)-$lastProgressWatchdog).TotalSeconds -ge 10){
+            Ensure-ProgressMonitor
+            $lastProgressWatchdog=Get-Date
+        }
         try {
             $comments=Get-InboxComments -IssueNumber $issue -SinceUtc $lastSeenUtc
             foreach($comment in $comments){
@@ -142,6 +214,7 @@ function Start-Inbox {
         Start-Sleep -Seconds ([math]::Max(2,[math]::Min(30,$PollSeconds)))
     }
     Write-BridgeLog INFO 'INBOX_SERVICE_END' "run_id=$env:GITHUB_RUN_ID; reason=duration_elapsed"
+    if($script:ProgressProcess){try{$script:ProgressProcess.Refresh();if(-not $script:ProgressProcess.HasExited){Stop-Process -Id $script:ProgressProcess.Id -Force -ErrorAction SilentlyContinue}}catch{}}
 }
 try { Start-Inbox }
 catch { Write-BridgeLog FATAL 'SCRIPT_EXIT_ERROR' "error=$($_.Exception.Message); type=$($_.Exception.GetType().FullName); stack=$($_.ScriptStackTrace)"; throw }
