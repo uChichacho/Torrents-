@@ -461,8 +461,47 @@ jobs:
         id: wait_megasync
         continue-on-error: true
         shell: pwsh
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ inputs.telegram_chat_id }}
+          QBITTORRENT_WEBUI_USERNAME: ${{ secrets.QBITTORRENT_WEBUI_USERNAME }}
+          QBITTORRENT_WEBUI_PASSWORD: ${{ secrets.QBITTORRENT_WEBUI_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
+
+          # Mantém um monitor ativo durante a espera do macro. O serviço persistente
+          # da caixa de entrada assumirá a supervisão e o watchdog após esta etapa.
+          $progressPath = Join-Path $env:GITHUB_WORKSPACE "scripts\progresso.ps1"
+          if (Test-Path -LiteralPath $progressPath) {
+            New-Item -ItemType Directory -Force -Path "C:\CloudSync\logs" | Out-Null
+            $progressOut = "C:\CloudSync\logs\progresso-stdout.log"
+            $progressErr = "C:\CloudSync\logs\progresso-stderr.log"
+            $pwsh = Join-Path $PSHOME "pwsh.exe"
+            $progressArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $progressPath, "-DurationMinutes", "330", "-PollSeconds", "1")
+            $progressProc = Start-Process -FilePath $pwsh -ArgumentList $progressArgs -WorkingDirectory $env:GITHUB_WORKSPACE -WindowStyle Hidden -PassThru -RedirectStandardOutput $progressOut -RedirectStandardError $progressErr
+            Start-Sleep -Seconds 2
+            $progressProc.Refresh()
+            if ($progressProc.HasExited) {
+              $heartbeatPath = "C:\CloudSync\logs\progresso-heartbeat.json"
+              $existingMonitor = $false
+              if (Test-Path -LiteralPath $heartbeatPath) {
+                try {
+                  $hb = Get-Content -LiteralPath $heartbeatPath -Raw | ConvertFrom-Json
+                  $age = ([DateTime]::UtcNow - [DateTime]::Parse([string]$hb.timestamp_utc).ToUniversalTime()).TotalSeconds
+                  $existingMonitor = ($age -le 75 -and (Get-Process -Id ([int]$hb.pid) -ErrorAction SilentlyContinue))
+                } catch { $existingMonitor = $false }
+              }
+              if (-not $existingMonitor) {
+                if (Test-Path -LiteralPath $progressErr) { Get-Content -LiteralPath $progressErr -Tail 30 }
+                throw "O monitor de progresso não permaneceu ativo durante a espera do MEGAsync."
+              }
+              Write-Host "Monitor de progresso já estava ativo; instância existente mantida."
+            } else {
+              Write-Host "Monitor de progresso ativo durante a espera do MEGAsync. PID: $($progressProc.Id)"
+            }
+          } else {
+            throw "Não encontrei .\scripts\progresso.ps1 para acompanhar os downloads."
+          }
 
           $okFile = "C:\CloudSync\logs\megasync-configured.ok"
           $failFile = "C:\CloudSync\logs\megasync-configured.fail"
@@ -507,6 +546,10 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_API_URL: ${{ github.api_url }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ inputs.telegram_chat_id }}
+          QBITTORRENT_WEBUI_USERNAME: ${{ secrets.QBITTORRENT_WEBUI_USERNAME }}
+          QBITTORRENT_WEBUI_PASSWORD: ${{ secrets.QBITTORRENT_WEBUI_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
           $scriptPath = Join-Path $env:GITHUB_WORKSPACE "scripts\qbittorrent-bridge.ps1"
@@ -530,6 +573,7 @@ jobs:
             C:\CloudSync\logs\progresso.log
             C:\CloudSync\logs\progresso-stdout.log
             C:\CloudSync\logs\progresso-stderr.log
+            C:\CloudSync\logs\progresso-heartbeat.json
             C:\CloudSync\logs\telegram-download-progress.json
           if-no-files-found: warn
           retention-days: 7
