@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param([int]$DurationMinutes=330,[int]$PollSeconds=1)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
@@ -23,7 +23,9 @@ function Load-State {
         try{
             $loaded=Get-Content -LiteralPath $stateFile -Raw|ConvertFrom-Json -AsHashtable
             if($loaded -and $loaded.torrents -is [System.Collections.IDictionary]){
-                return $loaded
+                $torrentMap=@{}
+                foreach($key in $loaded.torrents.Keys){$torrentMap[[string]$key]=$loaded.torrents[$key]}
+                return @{torrents=$torrentMap}
             }
         }catch{Log "Estado anterior inválido; será recriado: $($_.Exception.Message)"}
     }
