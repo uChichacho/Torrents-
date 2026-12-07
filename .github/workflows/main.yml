@@ -344,31 +344,42 @@ jobs:
         id: start_download_progress
         continue-on-error: true
         shell: pwsh
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ inputs.telegram_chat_id }}
         run: |
           $ErrorActionPreference = "Stop"
           $progressPath = Join-Path $env:GITHUB_WORKSPACE "scripts\progresso.ps1"
           if (-not (Test-Path -LiteralPath $progressPath)) { throw "Não encontrei .\scripts\progresso.ps1 no repositório." }
+
           if ([string]::IsNullOrWhiteSpace($env:TELEGRAM_BOT_TOKEN) -or [string]::IsNullOrWhiteSpace($env:TELEGRAM_CHAT_ID)) {
-            Write-Warning "Acompanhamento Telegram não iniciado: configure o secret TELEGRAM_BOT_TOKEN e envie o chat_id."
-          } else {
-            New-Item -ItemType Directory -Force -Path "C:\CloudSync\logs" | Out-Null
-            $progressOut = "C:\CloudSync\logs\progresso-stdout.log"
-            $progressErr = "C:\CloudSync\logs\progresso-stderr.log"
-            $progressArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$progressPath`" -DurationMinutes 330 -PollSeconds 1"
-            $progressProc = Start-Process -FilePath "powershell.exe" -ArgumentList $progressArgs -WorkingDirectory $env:GITHUB_WORKSPACE -WindowStyle Hidden -PassThru -RedirectStandardOutput $progressOut -RedirectStandardError $progressErr
-            Start-Sleep -Seconds 3
-            $progressProc.Refresh()
-            if ($progressProc.HasExited) {
-              Write-Warning "O monitor de progresso encerrou na inicialização (código $($progressProc.ExitCode))."
-              if (Test-Path -LiteralPath $progressErr) { Get-Content -LiteralPath $progressErr -ErrorAction SilentlyContinue | Select-Object -Last 30 }
-              if (Test-Path -LiteralPath "C:\CloudSync\logs\progresso.log") { Get-Content -LiteralPath "C:\CloudSync\logs\progresso.log" -ErrorAction SilentlyContinue | Select-Object -Last 30 }
-            } else {
-              Write-Host "Monitor de progresso Telegram ativo. PID: $($progressProc.Id)"
+            throw "Acompanhamento Telegram não iniciado: TELEGRAM_BOT_TOKEN ou telegram_chat_id ausente."
+          }
+
+          New-Item -ItemType Directory -Force -Path "C:\CloudSync\logs" | Out-Null
+          $api = "http://127.0.0.1:8080/api/v2/torrents/info"
+          $apiReady = $false
+          for ($i = 0; $i -lt 45; $i++) {
+            try {
+              $null = Invoke-RestMethod -Uri $api -Method Get -TimeoutSec 3
+              $apiReady = $true
+              break
+            } catch {
+              Write-Host "Aguardando API do qBittorrent ($($i + 1)/45): $($_.Exception.Message)"
+              Start-Sleep -Seconds 1
             }
           }
+          if (-not $apiReady) { throw "A API do qBittorrent não ficou disponível; o monitor não será iniciado." }
+
+          $progressOut = "C:\CloudSync\logs\progresso-stdout.log"
+          $progressErr = "C:\CloudSync\logs\progresso-stderr.log"
+          $pwsh = Join-Path $PSHOME "pwsh.exe"
+          $args = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $progressPath, "-DurationMinutes", "330", "-PollSeconds", "1")
+          $progressProc = Start-Process -FilePath $pwsh -ArgumentList $args -WorkingDirectory $env:GITHUB_WORKSPACE -WindowStyle Hidden -PassThru -RedirectStandardOutput $progressOut -RedirectStandardError $progressErr
+          Start-Sleep -Seconds 2
+          $progressProc.Refresh()
+          if ($progressProc.HasExited) {
+            if (Test-Path -LiteralPath $progressErr) { Get-Content -LiteralPath $progressErr -Tail 40 }
+            throw "O monitor de progresso encerrou na inicialização (código $($progressProc.ExitCode))."
+          }
+          Write-Host "Monitor de progresso Telegram ativo antes do Magnet. PID: $($progressProc.Id)"
 
       - name: Add Magnet to qBittorrent in sequential mode
         id: add_magnet
@@ -456,8 +467,6 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_API_URL: ${{ github.api_url }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ inputs.telegram_chat_id }}
         run: |
           $ErrorActionPreference = "Stop"
           $scriptPath = Join-Path $env:GITHUB_WORKSPACE "scripts\qbittorrent-bridge.ps1"
@@ -481,6 +490,7 @@ jobs:
             C:\CloudSync\logs\progresso.log
             C:\CloudSync\logs\progresso-stdout.log
             C:\CloudSync\logs\progresso-stderr.log
+            C:\CloudSync\logs\telegram-download-progress.json
           if-no-files-found: warn
           retention-days: 7
           compression-level: 6
