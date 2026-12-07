@@ -238,6 +238,9 @@ jobs:
         id: start_qbittorrent
         continue-on-error: true
         shell: pwsh
+        env:
+          QBITTORRENT_WEBUI_USERNAME: ${{ secrets.QBITTORRENT_WEBUI_USERNAME }}
+          QBITTORRENT_WEBUI_PASSWORD: ${{ secrets.QBITTORRENT_WEBUI_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
           Write-Host "Aguardando 60 segundos antes de abrir o qBittorrent..."
@@ -261,6 +264,24 @@ jobs:
             Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
           }
 
+          # As credenciais vêm dos GitHub Secrets; a senha é gravada somente como PBKDF2-HMAC-SHA512.
+          if ([string]::IsNullOrWhiteSpace($env:QBITTORRENT_WEBUI_USERNAME) -or [string]::IsNullOrWhiteSpace($env:QBITTORRENT_WEBUI_PASSWORD)) {
+            throw "Configure os secrets QBITTORRENT_WEBUI_USERNAME e QBITTORRENT_WEBUI_PASSWORD antes de iniciar o qBittorrent."
+          }
+          $salt = New-Object byte[] 16
+          [System.Security.Cryptography.RandomNumberGenerator]::Fill($salt)
+          $kdf = [System.Security.Cryptography.Rfc2898DeriveBytes]::new(
+            [System.Text.Encoding]::UTF8.GetBytes($env:QBITTORRENT_WEBUI_PASSWORD),
+            $salt,
+            100000,
+            [System.Security.Cryptography.HashAlgorithmName]::SHA512
+          )
+          try { $derivedKey = $kdf.GetBytes(64) } finally { $kdf.Dispose() }
+          $saltBase64 = [Convert]::ToBase64String($salt)
+          $hashBase64 = [Convert]::ToBase64String($derivedKey)
+          $webUiPasswordHash = ("@ByteArray({0}:{1})" -f $saltBase64, $hashBase64)
+          [Array]::Clear($derivedKey, 0, $derivedKey.Length)
+
           # Aceita o aviso legal do primeiro uso e habilita a WebUI somente em localhost.
           $qbConfigDir = Join-Path $env:APPDATA "qBittorrent"
           New-Item -ItemType Directory -Force -Path $qbConfigDir | Out-Null
@@ -282,6 +303,8 @@ jobs:
 
           $settings = @{
             "WebUI\Enabled" = "true"
+            "WebUI\Username" = $env:QBITTORRENT_WEBUI_USERNAME
+            "WebUI\Password_PBKDF2" = $webUiPasswordHash
             "WebUI\Address" = "127.0.0.1"
             "WebUI\Port" = "8080"
             "WebUI\LocalHostAuth" = "false"
@@ -355,7 +378,10 @@ jobs:
             Write-Warning "WebUI ainda não respondeu após 90 segundos; o monitor será iniciado mesmo assim e continuará tentando."
             Get-Process -Name "qbittorrent" -ErrorAction SilentlyContinue | Select-Object Id, MainWindowTitle | Format-Table | Out-String | Write-Host
             Get-NetTCPConnection -LocalPort 8080 -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String | Write-Host
-            Select-String -Path $qbConfig -Pattern '^\[LegalNotice\]','^Accepted=','^WebUI\\' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.Line }
+            Select-String -Path $qbConfig -Pattern '^\[LegalNotice\]','^Accepted=','^WebUI\\' -ErrorAction SilentlyContinue | ForEach-Object {
+              if ($_.Line -match '^WebUI\\Password_PBKDF2=') { Write-Host 'WebUI\Password_PBKDF2=<HASH CONFIGURADO>' }
+              else { Write-Host $_.Line }
+            }
           }
 
           Write-Host "Verificação de inicialização do qBittorrent concluída."
@@ -364,6 +390,11 @@ jobs:
         id: start_download_progress
         continue-on-error: true
         shell: pwsh
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ inputs.telegram_chat_id }}
+          QBITTORRENT_WEBUI_USERNAME: ${{ secrets.QBITTORRENT_WEBUI_USERNAME }}
+          QBITTORRENT_WEBUI_PASSWORD: ${{ secrets.QBITTORRENT_WEBUI_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
           $progressPath = Join-Path $env:GITHUB_WORKSPACE "scripts\progresso.ps1"
@@ -372,6 +403,9 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:TELEGRAM_BOT_TOKEN) -or [string]::IsNullOrWhiteSpace($env:TELEGRAM_CHAT_ID)) {
             throw "Acompanhamento Telegram não iniciado: TELEGRAM_BOT_TOKEN ou TELEGRAM_CHAT_ID ausente."
           }
+          if ([string]::IsNullOrWhiteSpace($env:QBITTORRENT_WEBUI_USERNAME) -or [string]::IsNullOrWhiteSpace($env:QBITTORRENT_WEBUI_PASSWORD)) {
+            throw "Acompanhamento Telegram não iniciado: configure os secrets QBITTORRENT_WEBUI_USERNAME e QBITTORRENT_WEBUI_PASSWORD."
+          }
 
           New-Item -ItemType Directory -Force -Path "C:\CloudSync\logs" | Out-Null
           $progressOut = "C:\CloudSync\logs\progresso-stdout.log"
@@ -379,13 +413,13 @@ jobs:
           $pwsh = Join-Path $PSHOME "pwsh.exe"
           $args = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $progressPath, "-DurationMinutes", "330", "-PollSeconds", "1")
           $progressProc = Start-Process -FilePath $pwsh -ArgumentList $args -WorkingDirectory $env:GITHUB_WORKSPACE -WindowStyle Hidden -PassThru -RedirectStandardOutput $progressOut -RedirectStandardError $progressErr
-          Start-Sleep -Seconds 2
+          Start-Sleep -Seconds 3
           $progressProc.Refresh()
           if ($progressProc.HasExited) {
             if (Test-Path -LiteralPath $progressErr) { Get-Content -LiteralPath $progressErr -Tail 40 }
             throw "O monitor de progresso encerrou na inicialização (código $($progressProc.ExitCode))."
           }
-          Write-Host "Monitor de progresso Telegram ativo antes do Magnet. PID: $($progressProc.Id). A API será consultada continuamente pelo próprio monitor."
+          Write-Host "Monitor de progresso Telegram ativo antes do Magnet. PID: $($progressProc.Id). API autenticada do qBittorrent será consultada continuamente."
 
       - name: Add Magnet to qBittorrent in sequential mode
         id: add_magnet
