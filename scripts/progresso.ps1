@@ -7,6 +7,8 @@ $stateDir='C:\CloudSync\logs'
 $stateFile=Join-Path $stateDir 'telegram-download-progress.json'
 $logFile=Join-Path $stateDir 'progresso.log'
 $script:lastApiErrorLog=[DateTime]::MinValue
+$script:lastAuthAttempt=[DateTime]::MinValue
+$script:webSession=$null
 New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
 
 function Log([string]$m){
@@ -33,7 +35,8 @@ function Telegram([string]$method,[hashtable]$body){
     }
 }
 function Save-State {
-    $script:state | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $stateFile -Encoding UTF8
+    try{$script:state | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $stateFile -Encoding UTF8}
+    catch{Log "Falha ao salvar estado dos torrents: $($_.Exception.Message)"}
 }
 function Load-State {
     if(Test-Path -LiteralPath $stateFile){
@@ -48,20 +51,51 @@ function Load-State {
     }
     return @{torrents=@{}}
 }
+function Connect-QBittorrent {
+    if([string]::IsNullOrWhiteSpace($env:QBITTORRENT_WEBUI_USERNAME) -or [string]::IsNullOrWhiteSpace($env:QBITTORRENT_WEBUI_PASSWORD)){
+        throw 'Credenciais da WebUI ausentes nas variáveis de ambiente.'
+    }
+    $script:lastAuthAttempt=Get-Date
+    $session=New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    $login=Invoke-WebRequest -UseBasicParsing -Uri "$apiBase/auth/login" -Method Post `
+        -Body @{username=$env:QBITTORRENT_WEBUI_USERNAME;password=$env:QBITTORRENT_WEBUI_PASSWORD} `
+        -WebSession $session -TimeoutSec 10
+    $loginText=[string]$login.Content
+    if($loginText -and $loginText.Trim() -ne 'Ok.'){
+        throw "Autenticação da WebUI recusada pelo qBittorrent (resposta: $loginText)."
+    }
+    # A consulta autenticada confirma que o cookie de sessão foi aceito.
+    $null=Invoke-RestMethod -Uri "$apiBase/torrents/info" -Method Get -WebSession $session -TimeoutSec 10
+    $script:webSession=$session
+    Log 'Sessão autenticada da WebUI do qBittorrent estabelecida.'
+}
+function Test-AuthFailure($err){
+    try{
+        $status=[int]$err.Exception.Response.StatusCode
+        return ($status -eq 401 -or $status -eq 403)
+    }catch{return $false}
+}
 function Get-Torrents {
-    try {
-        return @(Invoke-RestMethod -Uri "$apiBase/torrents/info" -Method Get -TimeoutSec 8)
-    } catch {
-        # O monitor permanece vivo enquanto a WebUI inicia; evita inundar o log.
-        if (((Get-Date) - $script:lastApiErrorLog).TotalSeconds -ge 30) {
-            Log "Aguardando/recuperando WebUI do qBittorrent: $($_.Exception.Message)"
-            $script:lastApiErrorLog = Get-Date
+    try{
+        if(-not $script:webSession){Connect-QBittorrent}
+        return @(Invoke-RestMethod -Uri "$apiBase/torrents/info" -Method Get -WebSession $script:webSession -TimeoutSec 8)
+    }catch{
+        $firstError=$_.Exception.Message
+        if((Test-AuthFailure $_) -or -not $script:webSession){
+            try{
+                Connect-QBittorrent
+                return @(Invoke-RestMethod -Uri "$apiBase/torrents/info" -Method Get -WebSession $script:webSession -TimeoutSec 8)
+            }catch{$firstError=$_.Exception.Message}
+        }
+        if(((Get-Date)-$script:lastApiErrorLog).TotalSeconds -ge 30){
+            Log "Aguardando/recuperando API autenticada do qBittorrent: $firstError"
+            $script:lastApiErrorLog=Get-Date
         }
         return @()
     }
 }
 function Format-Size([long]$n){
-    if($n -lt 0){return "obtendo metadados"}
+    if($n -lt 0){return 'obtendo metadados'}
     if($n -ge 1TB){return ('{0:N2} TB' -f ($n/1TB))}
     if($n -ge 1GB){return ('{0:N2} GB' -f ($n/1GB))}
     if($n -ge 1MB){return ('{0:N1} MB' -f ($n/1MB))}
@@ -71,8 +105,22 @@ function Format-Size([long]$n){
 function Format-Duration([double]$seconds){
     if($seconds -lt 0){$seconds=0}
     $span=[TimeSpan]::FromSeconds([Math]::Floor($seconds))
-    if($span.TotalDays -ge 1){return ('{0}:{1:00}:{2:00}:{3:00}' -f [int]$span.TotalDays,$span.Hours,$span.Minutes,$span.Seconds)}
-    return $span.ToString('hh\:mm\:ss')
+    if($span.TotalDays -ge 1){return ('{0}d {1:00}h {2:00}m' -f [int]$span.TotalDays,$span.Hours,$span.Minutes)}
+    if($span.TotalHours -ge 1){return ('{0}h {1:00}m {2:00}s' -f [int]$span.TotalHours,$span.Minutes,$span.Seconds)}
+    if($span.TotalMinutes -ge 1){return ('{0}m {1:00}s' -f [int]$span.TotalMinutes,$span.Seconds)}
+    return ('{0}s' -f $span.Seconds)
+}
+function Format-Speed([long]$n){
+    if($n -le 0){return 'Aguardando fontes'}
+    if($n -ge 1GB){return ('{0:N2} GB/s' -f ($n/1GB))}
+    if($n -ge 1MB){return ('{0:N2} MB/s' -f ($n/1MB))}
+    if($n -ge 1KB){return ('{0:N0} KB/s' -f ($n/1KB))}
+    return "$n B/s"
+}
+function Format-Remaining([long]$seconds){
+    # qBittorrent usa valores negativos ou 8640000 quando não consegue estimar.
+    if($seconds -le 0 -or $seconds -ge 8640000){return 'Calculando...'}
+    return (Format-Duration $seconds)
 }
 function Bar([double]$p){
     $p=[Math]::Max(0,[Math]::Min(100,$p))
@@ -86,56 +134,57 @@ function Bar([double]$p){
     }
     return ($cells -join '')
 }
-function Progress-Text([string]$name,[double]$pct,[long]$downloaded,[long]$total){
-    $formatted=$pct.ToString('F2',[Globalization.CultureInfo]::InvariantCulture)
-    if($downloaded -lt 0){$downloaded=0}
-    $downloadedText=Format-Size $downloaded
-    $totalText=Format-Size $total
-    return "⏳ PROCESSANDO no Armazenamento Interno: $name`n`n$(Bar $pct)`n`n📦 Progresso: $formatted% ($downloadedText / $totalText)"
-}
 function Get-DownloadedBytes($torrent){
-    try {
-        if ($torrent.PSObject.Properties.Name -contains 'completed' -and [long]$torrent.completed -ge 0) {
-            return [long]$torrent.completed
-        }
-    } catch { }
-    try { return [Math]::Max(0,[long]$torrent.downloaded) } catch { return 0L }
+    try{return [Math]::Max(0,[long]$torrent.downloaded)}catch{}
+    try{return [Math]::Max(0,[long]$torrent.completed)}catch{}
+    return 0L
 }
 function Get-TotalBytes($torrent){
-    try { return [long]$torrent.size } catch { return -1L }
-}
-function Get-ElapsedSeconds($torrent,$started){
-    try {
-        if ($started) {
-            $elapsed = ((Get-Date) - [DateTime]$started).TotalSeconds
-            if ($elapsed -gt 2) { return $elapsed }
-        }
-    } catch { }
-    try {
-        if ($torrent.PSObject.Properties.Name -contains 'time_active' -and [double]$torrent.time_active -gt 0) {
-            return [double]$torrent.time_active
-        }
-    } catch { }
-    return 0.0
+    try{if([long]$torrent.total_size -gt 0){return [long]$torrent.total_size}}catch{}
+    try{return [long]$torrent.size}catch{return -1L}
 }
 function Get-StartTime($torrent){
-    # Marca o primeiro instante em que o monitor observou este download.
-    # added_on pode anteceder bastante o início real quando o torrent fica na fila.
+    # Usa o tempo ativo informado pelo qBittorrent quando o monitor encontra um torrent já em andamento.
+    try{
+        if([double]$torrent.time_active -gt 0){return (Get-Date).AddSeconds(-[double]$torrent.time_active)}
+    }catch{}
+    try{
+        if([long]$torrent.added_on -gt 0){return [DateTimeOffset]::FromUnixTimeSeconds([long]$torrent.added_on).LocalDateTime}
+    }catch{}
     return Get-Date
 }
-function Send-ProgressMessage([string]$name,[double]$pct,[long]$downloaded,[long]$total){
-    $r=Telegram 'sendMessage' @{chat_id=$env:TELEGRAM_CHAT_ID;text=(Progress-Text $name $pct $downloaded $total);disable_web_page_preview=$true}
+function Get-ElapsedSeconds($torrent,$started){
+    try{
+        if([double]$torrent.time_active -gt 0){return [double]$torrent.time_active}
+    }catch{}
+    try{
+        if($started){$elapsed=((Get-Date)-[DateTime]$started).TotalSeconds;if($elapsed -gt 0){return $elapsed}}
+    }catch{}
+    return 0.0
+}
+function Progress-Text($torrent,[double]$pct,[long]$downloaded,[long]$total,[double]$elapsed){
+    $name=[string]$torrent.name
+    $formatted=$pct.ToString('F2',[Globalization.CultureInfo]::InvariantCulture)
+    $speed=0L;$eta=-1L
+    try{$speed=[long]$torrent.dlspeed}catch{}
+    try{$eta=[long]$torrent.eta}catch{}
+    $downloadedText=Format-Size $downloaded
+    $totalText=Format-Size $total
+    return "⏳ PROCESSANDO no Armazenamento Interno`n🎬 $name`n`n$(Bar $pct)`n`n📊 Progresso: $formatted%`n📦 Baixado: $downloadedText / $totalText`n⚡ Velocidade: $(Format-Speed $speed)`n⏱️ Tempo decorrido: $(Format-Duration $elapsed)`n🕒 Tempo restante estimado: $(Format-Remaining $eta)"
+}
+function Send-ProgressMessage($torrent,[double]$pct,[long]$downloaded,[long]$total,[double]$elapsed){
+    $r=Telegram 'sendMessage' @{chat_id=$env:TELEGRAM_CHAT_ID;text=(Progress-Text $torrent $pct $downloaded $total $elapsed);disable_web_page_preview=$true}
     return [string]$r.result.message_id
 }
-function Edit-Progress([string]$messageId,[string]$name,[double]$pct,[long]$downloaded,[long]$total){
+function Edit-Progress([string]$messageId,$torrent,[double]$pct,[long]$downloaded,[long]$total,[double]$elapsed){
     if([string]::IsNullOrWhiteSpace($messageId)){return $false}
     try{
-        [void](Telegram 'editMessageText' @{chat_id=$env:TELEGRAM_CHAT_ID;message_id=[long]$messageId;text=(Progress-Text $name $pct $downloaded $total);disable_web_page_preview=$true})
+        [void](Telegram 'editMessageText' @{chat_id=$env:TELEGRAM_CHAT_ID;message_id=[long]$messageId;text=(Progress-Text $torrent $pct $downloaded $total $elapsed);disable_web_page_preview=$true})
         return $true
     }catch{
-        $detail = [string]$_.Exception.Message
-        if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $detail += " " + [string]$_.ErrorDetails.Message }
-        if($detail -notmatch '(?i)message is not modified') { Log "Falha ao editar mensagem $messageId : $detail" }
+        $detail=[string]$_.Exception.Message
+        if($_.ErrorDetails -and $_.ErrorDetails.Message){$detail += ' '+[string]$_.ErrorDetails.Message}
+        if($detail -notmatch '(?i)message is not modified'){Log "Falha ao editar mensagem $messageId : $detail"}
         return $false
     }
 }
@@ -145,96 +194,72 @@ function Delete-ProgressMessage([string]$messageId){
     catch{Log "Falha ao apagar mensagem de progresso $messageId : $($_.Exception.Message)"}
 }
 function Send-CompletedMessage([string]$name,[long]$size,[double]$seconds){
-    $text="🎉 DOWNLOAD CONCLUÍDO COM SUCESSO!`n`n📁 Arquivo: $name`n💽 Tamanho: $(Format-Size $size)`n⏱️ Tempo de download: $(Format-Duration $seconds)`n`n✅ Arquivo recebido integralmente."
+    $text="🏁 DOWNLOAD CONCLUÍDO!`n`n🎬 $name`n📦 Tamanho total: $(Format-Size $size)`n⏱️ Tempo de download: $(Format-Duration $seconds)`n`n✅ Arquivo recebido integralmente."
     [void](Telegram 'sendMessage' @{chat_id=$env:TELEGRAM_CHAT_ID;text=$text;disable_web_page_preview=$true})
 }
 function Is-Completed($torrent,[double]$pct){
     return ($pct -ge 99.999 -or [string]$torrent.state -match '^(uploading|stalledUP|queuedUP|pausedUP|completed|forcedUP)$')
 }
 if([string]::IsNullOrWhiteSpace($env:TELEGRAM_BOT_TOKEN) -or [string]::IsNullOrWhiteSpace($env:TELEGRAM_CHAT_ID)){
-    Log 'Token/chat_id ausente; encerrando.'
-    exit 2
+    Log 'Token/chat_id ausente; encerrando.';exit 2
+}
+if([string]::IsNullOrWhiteSpace($env:QBITTORRENT_WEBUI_USERNAME) -or [string]::IsNullOrWhiteSpace($env:QBITTORRENT_WEBUI_PASSWORD)){
+    Log 'Credenciais da WebUI ausentes; configure os secrets QBITTORRENT_WEBUI_USERNAME e QBITTORRENT_WEBUI_PASSWORD.';exit 2
 }
 $script:state=Load-State
 $initial=Get-Torrents
 foreach($t in $initial){
-    $hash=[string]$t.hash
-    if(-not $hash){continue}
-    $name=[string]$t.name
-    $pct=[Math]::Max(0,[Math]::Min(100,[double]$t.progress*100))
-    $size=Get-TotalBytes $t
-    $downloaded=Get-DownloadedBytes $t
-    $done=Is-Completed $t $pct
+    $hash=[string]$t.hash;if(-not $hash){continue}
+    $name=[string]$t.name;$pct=[Math]::Max(0,[Math]::Min(100,[double]$t.progress*100))
+    $size=Get-TotalBytes $t;$downloaded=Get-DownloadedBytes $t;$done=Is-Completed $t $pct
     if(-not $script:state.torrents.ContainsKey($hash)){
         if($done){
-            # Torrent já concluído antes do monitor iniciar: registra silenciosamente.
+            # Torrent concluído antes do monitor iniciar: não gera notificação retroativa.
             $script:state.torrents[$hash]=@{completed=$true;notified=$true;name=$name;size=$size;start_time=$null;message_id=$null}
         }else{
             try{
-                $started=Get-StartTime $t
-                $mid=Send-ProgressMessage $name $pct $downloaded $size
-                $script:state.torrents[$hash]=@{message_id=$mid;completed=$false;notified=$false;name=$name;size=$size;start_time=$started.ToString('o');last_text=(Progress-Text $name $pct $downloaded $size);last_edit_at=(Get-Date).ToString('o')}
+                $started=Get-StartTime $t;$elapsed=Get-ElapsedSeconds $t $started
+                $mid=Send-ProgressMessage $t $pct $downloaded $size $elapsed
+                $script:state.torrents[$hash]=@{message_id=$mid;completed=$false;notified=$false;name=$name;size=$size;start_time=$started.ToString('o');last_text=(Progress-Text $t $pct $downloaded $size $elapsed);last_edit_at=(Get-Date).ToString('o')}
                 Log "Torrent ativo recuperado: $name hash=$hash message=$mid"
             }catch{Log "Falha ao criar mensagem para torrent ativo $name : $($_.Exception.Message)"}
-        }
-    }elseif($done){
-        $entry=$script:state.torrents[$hash]
-        if(-not [bool]$entry.notified){
-            $started=Get-StartTime $t
-            try{$started=[DateTime]::Parse([string]$entry.start_time)}catch{}
-            $elapsed=Get-ElapsedSeconds $t $started
-            Delete-ProgressMessage ([string]$entry.message_id)
-            try{Send-CompletedMessage $name $size $elapsed;Log "Conclusão recuperada após reinício: $name hash=$hash"}catch{Log "Falha ao notificar conclusão recuperada de $name : $($_.Exception.Message)"}
-            $entry.completed=$true;$entry.notified=$true;$entry.message_id=$null;$entry.name=$name;$entry.size=$size
         }
     }
 }
 Save-State
 $deadline=(Get-Date).AddMinutes($DurationMinutes)
-Log "Monitor iniciado ANTES do envio de Magnet; poll=${PollSeconds}s; duration=${DurationMinutes}min"
+Log "Monitor autenticado iniciado antes do Magnet; poll=${PollSeconds}s; duration=${DurationMinutes}min"
 while((Get-Date) -lt $deadline){
     $items=Get-Torrents
     foreach($t in $items){
-        $hash=[string]$t.hash
-        if(-not $hash){continue}
-        $name=[string]$t.name
-        $pct=[Math]::Max(0,[Math]::Min(100,[double]$t.progress*100))
-        $size=Get-TotalBytes $t
-        $downloaded=Get-DownloadedBytes $t
-        $done=Is-Completed $t $pct
+        $hash=[string]$t.hash;if(-not $hash){continue}
+        $name=[string]$t.name;$pct=[Math]::Max(0,[Math]::Min(100,[double]$t.progress*100))
+        $size=Get-TotalBytes $t;$downloaded=Get-DownloadedBytes $t;$done=Is-Completed $t $pct
         if(-not $script:state.torrents.ContainsKey($hash)){
-            $started=Get-StartTime $t
+            $started=Get-StartTime $t;$elapsed=Get-ElapsedSeconds $t $started
             try{
-                # Cria a mensagem de progresso assim que o torrent aparece na API,
-                # mesmo se um arquivo muito pequeno já tiver chegado a 100%.
-                $mid=Send-ProgressMessage $name $pct $downloaded $size
-                $script:state.torrents[$hash]=@{message_id=$mid;completed=$false;notified=$false;name=$name;size=$size;start_time=$started.ToString('o');last_text=(Progress-Text $name $pct $downloaded $size);last_edit_at=(Get-Date).ToString('o')}
+                # Cria uma mensagem mesmo se um torrent pequeno já chegar concluído na primeira leitura.
+                $mid=Send-ProgressMessage $t $pct $downloaded $size $elapsed
+                $script:state.torrents[$hash]=@{message_id=$mid;completed=$false;notified=$false;name=$name;size=$size;start_time=$started.ToString('o');last_text=(Progress-Text $t $pct $downloaded $size $elapsed);last_edit_at=(Get-Date).ToString('o')}
                 Log "Novo torrent detectado: $name hash=$hash message=$mid progress=$pct downloaded=$downloaded size=$size"
             }catch{Log "Não foi possível criar mensagem Telegram para $name : $($_.Exception.Message)";continue}
             if($done){
                 Delete-ProgressMessage $mid
-                try{Send-CompletedMessage $name $size 0;Log "Torrent concluído antes da primeira leitura: $name hash=$hash"}catch{Log "Falha ao notificar conclusão de $name : $($_.Exception.Message)"}
-                $script:state.torrents[$hash].completed=$true
-                $script:state.torrents[$hash].notified=$true
-                $script:state.torrents[$hash].message_id=$null
+                try{Send-CompletedMessage $name $size $elapsed;Log "Torrent concluído antes da primeira atualização: $name hash=$hash"}
+                catch{Log "Falha ao notificar conclusão de $name : $($_.Exception.Message)"}
+                $script:state.torrents[$hash].completed=$true;$script:state.torrents[$hash].notified=$true;$script:state.torrents[$hash].message_id=$null
                 continue
             }
         }
         $entry=$script:state.torrents[$hash]
         if(-not $done -and [bool]$entry.completed){
             try{
-                $mid=Send-ProgressMessage $name $pct $downloaded $size
-                $entry.message_id=$mid
-                $entry.completed=$false
-                $entry.notified=$false
-                $entry.start_time=(Get-Date).ToString('o')
-                $entry.last_text=Progress-Text $name $pct $downloaded $size
-                $entry.last_edit_at=(Get-Date).ToString('o')
+                $started=Get-StartTime $t;$elapsed=Get-ElapsedSeconds $t $started
+                $mid=Send-ProgressMessage $t $pct $downloaded $size $elapsed
+                $entry.message_id=$mid;$entry.completed=$false;$entry.notified=$false;$entry.start_time=$started.ToString('o')
+                $entry.last_text=Progress-Text $t $pct $downloaded $size $elapsed;$entry.last_edit_at=(Get-Date).ToString('o')
                 Log "Torrent retomado após conclusão anterior: $name hash=$hash message=$mid"
-            }catch{
-                Log "Falha ao recriar mensagem para torrent retomado $name : $($_.Exception.Message)"
-                continue
-            }
+            }catch{Log "Falha ao recriar mensagem para torrent retomado $name : $($_.Exception.Message)";continue}
         }
         if($done -and -not [bool]$entry.notified){
             $started=Get-StartTime $t
@@ -248,14 +273,15 @@ while((Get-Date) -lt $deadline){
             continue
         }
         if(-not $done -and -not [bool]$entry.completed -and $entry.message_id){
-            $newText = Progress-Text $name $pct $downloaded $size
-            $lastText = [string]$entry.last_text
-            $lastEdit = [DateTime]::MinValue
-            try { $lastEdit = [DateTime]::Parse([string]$entry.last_edit_at) } catch { }
-            if ($newText -ne $lastText -and ((Get-Date) - $lastEdit).TotalSeconds -ge 2) {
-                if (Edit-Progress ([string]$entry.message_id) $name $pct $downloaded $size) {
-                    $entry.last_text = $newText
-                    $entry.last_edit_at = (Get-Date).ToString('o')
+            $started=Get-StartTime $t
+            try{$started=[DateTime]::Parse([string]$entry.start_time)}catch{}
+            $elapsed=Get-ElapsedSeconds $t $started
+            $newText=Progress-Text $t $pct $downloaded $size $elapsed
+            $lastText=[string]$entry.last_text;$lastEdit=[DateTime]::MinValue
+            try{$lastEdit=[DateTime]::Parse([string]$entry.last_edit_at)}catch{}
+            if($newText -ne $lastText -and ((Get-Date)-$lastEdit).TotalSeconds -ge 2){
+                if(Edit-Progress ([string]$entry.message_id) $t $pct $downloaded $size $elapsed){
+                    $entry.last_text=$newText;$entry.last_edit_at=(Get-Date).ToString('o')
                 }
             }
         }
