@@ -1,5 +1,5 @@
-[CmdletBinding()]
-param([int]$DurationMinutes=330,[int]$PollSeconds=3)
+﻿[CmdletBinding()]
+param([int]$DurationMinutes=330,[int]$PollSeconds=1)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 $apiBase='http://127.0.0.1:8080/api/v2'
@@ -58,25 +58,25 @@ function Bar([double]$p){
     }
     return ($cells -join '')
 }
-function Progress-Text([string]$name,[double]$pct){
+function Progress-Text([string]$name,[double]$pct,[long]$downloaded,[long]$total){
     $formatted=$pct.ToString('F2',[Globalization.CultureInfo]::InvariantCulture)
-    return "⏳ PROCESSANDO no Armazenamento Interno: $name`n`n$(Bar $pct)`n`n📦 Progresso: $formatted%"
+    $downloadedText=Format-Size $downloaded
+    $totalText=Format-Size $total
+    return "⏳ PROCESSANDO no Armazenamento Interno: $name`n`n$(Bar $pct)`n`n📦 Progresso: $formatted% ($downloadedText / $totalText)"
 }
 function Get-StartTime($torrent){
-    try{
-        $added=[double]$torrent.added_on
-        if($added -gt 0){return [DateTimeOffset]::FromUnixTimeSeconds([long]$added).LocalDateTime}
-    }catch{}
+    # Marca o primeiro instante em que o monitor observou este download.
+    # added_on pode anteceder bastante o início real quando o torrent fica na fila.
     return Get-Date
 }
-function Send-ProgressMessage([string]$name,[double]$pct){
-    $r=Telegram 'sendMessage' @{chat_id=$env:TELEGRAM_CHAT_ID;text=(Progress-Text $name $pct);disable_web_page_preview=$true}
+function Send-ProgressMessage([string]$name,[double]$pct,[long]$downloaded,[long]$total){
+    $r=Telegram 'sendMessage' @{chat_id=$env:TELEGRAM_CHAT_ID;text=(Progress-Text $name $pct $downloaded $total);disable_web_page_preview=$true}
     return [string]$r.result.message_id
 }
-function Edit-Progress([string]$messageId,[string]$name,[double]$pct){
+function Edit-Progress([string]$messageId,[string]$name,[double]$pct,[long]$downloaded,[long]$total){
     if([string]::IsNullOrWhiteSpace($messageId)){return}
     try{
-        [void](Telegram 'editMessageText' @{chat_id=$env:TELEGRAM_CHAT_ID;message_id=[long]$messageId;text=(Progress-Text $name $pct);disable_web_page_preview=$true})
+        [void](Telegram 'editMessageText' @{chat_id=$env:TELEGRAM_CHAT_ID;message_id=[long]$messageId;text=(Progress-Text $name $pct $downloaded $total);disable_web_page_preview=$true})
     }catch{
         if($_.Exception.Message -notmatch 'message is not modified'){Log "Falha ao editar mensagem $messageId : $($_.Exception.Message)"}
     }
@@ -87,7 +87,7 @@ function Delete-ProgressMessage([string]$messageId){
     catch{Log "Falha ao apagar mensagem de progresso $messageId : $($_.Exception.Message)"}
 }
 function Send-CompletedMessage([string]$name,[long]$size,[double]$seconds){
-    $text="🎉 DOWNLOAD CONCLUÍDO COM SUCESSO!`n`n🎬 Filme: $name`n💽 Tamanho: $(Format-Size $size)`n⏱️ Tempo de download: $(Format-Duration $seconds)`n`n✅ Arquivo recebido integralmente."
+    $text="🎉 DOWNLOAD CONCLUÍDO COM SUCESSO!`n`n📁 Arquivo: $name`n💽 Tamanho: $(Format-Size $size)`n⏱️ Tempo de download: $(Format-Duration $seconds)`n`n✅ Arquivo recebido integralmente."
     [void](Telegram 'sendMessage' @{chat_id=$env:TELEGRAM_CHAT_ID;text=$text;disable_web_page_preview=$true})
 }
 function Is-Completed($torrent,[double]$pct){
@@ -105,6 +105,7 @@ foreach($t in $initial){
     $name=[string]$t.name
     $pct=[Math]::Max(0,[Math]::Min(100,[double]$t.progress*100))
     $size=[long]$t.size
+    $downloaded=[long]$t.downloaded
     $done=Is-Completed $t $pct
     if(-not $script:state.torrents.ContainsKey($hash)){
         if($done){
@@ -113,7 +114,7 @@ foreach($t in $initial){
         }else{
             try{
                 $started=Get-StartTime $t
-                $mid=Send-ProgressMessage $name $pct
+                $mid=Send-ProgressMessage $name $pct $downloaded $size
                 $script:state.torrents[$hash]=@{message_id=$mid;completed=$false;notified=$false;name=$name;size=$size;start_time=$started.ToString('o')}
                 Log "Torrent ativo recuperado: $name hash=$hash message=$mid"
             }catch{Log "Falha ao criar mensagem para torrent ativo $name : $($_.Exception.Message)"}
@@ -132,7 +133,7 @@ foreach($t in $initial){
 }
 Save-State
 $deadline=(Get-Date).AddMinutes($DurationMinutes)
-Log "Monitor iniciado; poll=${PollSeconds}s; duration=${DurationMinutes}min"
+Log "Monitor iniciado ANTES do envio de Magnet; poll=${PollSeconds}s; duration=${DurationMinutes}min"
 while((Get-Date) -lt $deadline){
     $items=Get-Torrents
     foreach($t in $items){
@@ -141,24 +142,30 @@ while((Get-Date) -lt $deadline){
         $name=[string]$t.name
         $pct=[Math]::Max(0,[Math]::Min(100,[double]$t.progress*100))
         $size=[long]$t.size
+        $downloaded=[long]$t.downloaded
         $done=Is-Completed $t $pct
         if(-not $script:state.torrents.ContainsKey($hash)){
             $started=Get-StartTime $t
+            try{
+                # Cria a mensagem de progresso assim que o torrent aparece na API,
+                # mesmo se um arquivo muito pequeno já tiver chegado a 100%.
+                $mid=Send-ProgressMessage $name $pct $downloaded $size
+                $script:state.torrents[$hash]=@{message_id=$mid;completed=$false;notified=$false;name=$name;size=$size;start_time=$started.ToString('o')}
+                Log "Novo torrent detectado: $name hash=$hash message=$mid progress=$pct downloaded=$downloaded size=$size"
+            }catch{Log "Não foi possível criar mensagem Telegram para $name : $($_.Exception.Message)";continue}
             if($done){
+                Delete-ProgressMessage $mid
                 try{Send-CompletedMessage $name $size 0;Log "Torrent concluído antes da primeira leitura: $name hash=$hash"}catch{Log "Falha ao notificar conclusão de $name : $($_.Exception.Message)"}
-                $script:state.torrents[$hash]=@{completed=$true;notified=$true;name=$name;size=$size;start_time=$started.ToString('o');message_id=$null}
+                $script:state.torrents[$hash].completed=$true
+                $script:state.torrents[$hash].notified=$true
+                $script:state.torrents[$hash].message_id=$null
                 continue
             }
-            try{
-                $mid=Send-ProgressMessage $name $pct
-                $script:state.torrents[$hash]=@{message_id=$mid;completed=$false;notified=$false;name=$name;size=$size;start_time=$started.ToString('o')}
-                Log "Novo torrent detectado: $name hash=$hash message=$mid"
-            }catch{Log "Não foi possível criar mensagem Telegram para $name : $($_.Exception.Message)";continue}
         }
         $entry=$script:state.torrents[$hash]
         if(-not $done -and [bool]$entry.completed){
             try{
-                $mid=Send-ProgressMessage $name $pct
+                $mid=Send-ProgressMessage $name $pct $downloaded $size
                 $entry.message_id=$mid
                 $entry.completed=$false
                 $entry.notified=$false
@@ -181,11 +188,11 @@ while((Get-Date) -lt $deadline){
             continue
         }
         if(-not $done -and -not [bool]$entry.completed -and $entry.message_id){
-            Edit-Progress ([string]$entry.message_id) $name $pct
+            Edit-Progress ([string]$entry.message_id) $name $pct $downloaded $size
         }
         $entry.name=$name;$entry.size=$size
     }
     Save-State
-    Start-Sleep -Seconds ([Math]::Max(2,[Math]::Min(10,$PollSeconds)))
+    Start-Sleep -Seconds ([Math]::Max(1,[Math]::Min(10,$PollSeconds)))
 }
 Log 'Monitor encerrado por limite de duração.'
