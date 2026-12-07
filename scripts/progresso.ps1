@@ -1,5 +1,5 @@
-﻿[CmdletBinding()]
-param([int]$DurationMinutes=330,[int]$PollSeconds=3,[switch]$ShowPcReady)
+[CmdletBinding()]
+param([int]$DurationMinutes=330,[int]$PollSeconds=3)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 $apiBase='http://127.0.0.1:8080/api/v2'
@@ -156,6 +156,19 @@ while((Get-Date) -lt $deadline){
             }catch{Log "Não foi possível criar mensagem Telegram para $name : $($_.Exception.Message)";continue}
         }
         $entry=$script:state.torrents[$hash]
+        if(-not $done -and [bool]$entry.completed){
+            try{
+                $mid=Send-ProgressMessage $name $pct
+                $entry.message_id=$mid
+                $entry.completed=$false
+                $entry.notified=$false
+                $entry.start_time=(Get-Date).ToString('o')
+                Log "Torrent retomado após conclusão anterior: $name hash=$hash message=$mid"
+            }catch{
+                Log "Falha ao recriar mensagem para torrent retomado $name : $($_.Exception.Message)"
+                continue
+            }
+        }
         if($done -and -not [bool]$entry.notified){
             $started=Get-StartTime $t
             try{$started=[DateTime]::Parse([string]$entry.start_time)}catch{}
