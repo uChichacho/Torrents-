@@ -13,6 +13,11 @@ on:
         required: false
         default: ""
         type: string
+      telegram_chat_id:
+        description: "Chat Telegram para acompanhar os downloads"
+        required: false
+        default: ""
+        type: string
 permissions:
   contents: read
   issues: write
@@ -30,6 +35,8 @@ jobs:
       DEST_PATH: /
       MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
       MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ inputs.telegram_chat_id }}
 
     steps:
       - name: Checkout repository
@@ -236,6 +243,30 @@ jobs:
           Write-Host "Aguardando 60 segundos antes de abrir o qBittorrent..."
           Start-Sleep -Seconds 60
 
+          # API local do qBittorrent para o progresso em tempo real.
+          $qbConfigDir = Join-Path $env:APPDATA "qBittorrent"
+          New-Item -ItemType Directory -Force -Path $qbConfigDir | Out-Null
+          $qbConfig = Join-Path $qbConfigDir "qBittorrent.ini"
+          if (Test-Path -LiteralPath $qbConfig) { $ini = Get-Content -LiteralPath $qbConfig -Raw } else { $ini = "" }
+          $settings = @{
+            "WebUI\Enabled" = "true"; "WebUI\Address" = "127.0.0.1"; "WebUI\Port" = "8080"
+            "WebUI\AuthSubnetWhitelistEnabled" = "true"; "WebUI\AuthSubnetWhitelist" = "127.0.0.1/32"
+            "WebUI\CSRFProtection" = "false"; "WebUI\HostHeaderValidation" = "false"
+          }
+          $prefMatch = [regex]::Match($ini, '(?ms)^\[Preferences\]\s*(.*?)(?=^\[|\z)')
+          if ($prefMatch.Success) {
+            $prefBody = $prefMatch.Groups[1].Value
+            foreach ($entry in $settings.GetEnumerator()) {
+              $pattern = '(?m)^' + [regex]::Escape($entry.Key) + '=.*$'
+              if ($prefBody -match $pattern) { $prefBody = [regex]::Replace($prefBody,$pattern,($entry.Key + '=' + $entry.Value)) }
+              else { $prefBody = $prefBody.TrimEnd() + "`r`n" + $entry.Key + '=' + $entry.Value + "`r`n" }
+            }
+            $ini = $ini.Substring(0,$prefMatch.Groups[1].Index) + $prefBody + $ini.Substring($prefMatch.Groups[1].Index + $prefMatch.Groups[1].Length)
+          } else {
+            $ini = $ini.TrimEnd() + "`r`n`r`n[Preferences]`r`n" + (($settings.GetEnumerator() | ForEach-Object { $_.Key + '=' + $_.Value }) -join "`r`n") + "`r`n"
+          }
+          Set-Content -LiteralPath $qbConfig -Value $ini -Encoding UTF8
+
           # Se uma execução anterior deixou o qBittorrent oculto, encerra somente
           # as instâncias sem janela visível. Uma instância já visível é reutilizada.
           $running = @(Get-Process -Name "qbittorrent" -ErrorAction SilentlyContinue)
@@ -397,6 +428,16 @@ jobs:
           GITHUB_API_URL: ${{ github.api_url }}
         run: |
           $ErrorActionPreference = "Stop"
+          $progressPath = Join-Path $env:GITHUB_WORKSPACE "scripts\progresso.ps1"
+          if (-not (Test-Path -LiteralPath $progressPath)) { throw "Não encontrei .\scripts\progresso.ps1 no repositório." }
+          if ([string]::IsNullOrWhiteSpace($env:TELEGRAM_BOT_TOKEN) -or [string]::IsNullOrWhiteSpace($env:TELEGRAM_CHAT_ID)) {
+            Write-Warning "Acompanhamento Telegram não iniciado: configure o secret TELEGRAM_BOT_TOKEN e envie o chat_id."
+          } else {
+            $progressArgs = @("-NoProfile","-ExecutionPolicy","Bypass","-File",$progressPath,"-DurationMinutes","330")
+            if (-not [string]::IsNullOrWhiteSpace($env:MAGNET_LINK)) { $progressArgs += "-ShowPcReady" }
+            $progressProc = Start-Process -FilePath "powershell.exe" -ArgumentList $progressArgs -WindowStyle Hidden -PassThru
+            Write-Host "Monitor de progresso Telegram iniciado. PID: $($progressProc.Id)"
+          }
           $scriptPath = Join-Path $env:GITHUB_WORKSPACE "scripts\qbittorrent-bridge.ps1"
           if (-not (Test-Path -LiteralPath $scriptPath)) {
             throw "Não encontrei .\scripts\qbittorrent-bridge.ps1 no repositório."
