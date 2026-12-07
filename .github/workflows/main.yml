@@ -243,99 +243,119 @@ jobs:
           Write-Host "Aguardando 60 segundos antes de abrir o qBittorrent..."
           Start-Sleep -Seconds 60
 
-          # API local do qBittorrent para o progresso em tempo real.
+          # Encerra instâncias residuais ANTES de gravar as preferências,
+          # para que o qBittorrent carregue o INI atualizado ao iniciar.
+          $running = @(Get-Process -Name "qbittorrent" -ErrorAction SilentlyContinue)
+          foreach ($proc in $running) {
+            try {
+              $proc.Refresh()
+              if ($proc.MainWindowHandle -ne 0) { [void]$proc.CloseMainWindow() }
+            } catch { }
+          }
+          $closeDeadline = (Get-Date).AddSeconds(10)
+          while ((Get-Date) -lt $closeDeadline -and (Get-Process -Name "qbittorrent" -ErrorAction SilentlyContinue)) {
+            Start-Sleep -Milliseconds 500
+          }
+          Get-Process -Name "qbittorrent" -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Warning "Encerrando instância residual do qBittorrent (PID $($_.Id)) antes de aplicar a configuração."
+            Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+          }
+
+          # Aceita o aviso legal do primeiro uso e habilita a WebUI somente em localhost.
           $qbConfigDir = Join-Path $env:APPDATA "qBittorrent"
           New-Item -ItemType Directory -Force -Path $qbConfigDir | Out-Null
           $qbConfig = Join-Path $qbConfigDir "qBittorrent.ini"
           if (Test-Path -LiteralPath $qbConfig) { $ini = Get-Content -LiteralPath $qbConfig -Raw } else { $ini = "" }
+
+          $legalMatch = [regex]::Match($ini, '(?ms)^\[LegalNotice\]\s*(.*?)(?=^\[|\z)')
+          if ($legalMatch.Success) {
+            $legalBody = $legalMatch.Groups[1].Value
+            if ($legalBody -match '(?m)^Accepted=.*$') {
+              $legalBody = [regex]::Replace($legalBody, '(?m)^Accepted=.*$', 'Accepted=true')
+            } else {
+              $legalBody = $legalBody.TrimEnd() + "`r`nAccepted=true`r`n"
+            }
+            $ini = $ini.Substring(0, $legalMatch.Groups[1].Index) + $legalBody + $ini.Substring($legalMatch.Groups[1].Index + $legalMatch.Groups[1].Length)
+          } else {
+            $ini = $ini.TrimEnd() + "`r`n`r`n[LegalNotice]`r`nAccepted=true`r`n"
+          }
+
           $settings = @{
-            "WebUI\Enabled" = "true"; "WebUI\Address" = "127.0.0.1"; "WebUI\Port" = "8080"
-            "WebUI\AuthSubnetWhitelistEnabled" = "true"; "WebUI\AuthSubnetWhitelist" = "127.0.0.1/32"
-            "WebUI\CSRFProtection" = "false"; "WebUI\HostHeaderValidation" = "false"
+            "WebUI\Enabled" = "true"
+            "WebUI\Address" = "127.0.0.1"
+            "WebUI\Port" = "8080"
+            "WebUI\LocalHostAuth" = "false"
+            "WebUI\AuthSubnetWhitelistEnabled" = "true"
+            "WebUI\AuthSubnetWhitelist" = "127.0.0.1/32"
+            "WebUI\CSRFProtection" = "false"
+            "WebUI\HostHeaderValidation" = "false"
           }
           $prefMatch = [regex]::Match($ini, '(?ms)^\[Preferences\]\s*(.*?)(?=^\[|\z)')
           if ($prefMatch.Success) {
             $prefBody = $prefMatch.Groups[1].Value
             foreach ($entry in $settings.GetEnumerator()) {
               $pattern = '(?m)^' + [regex]::Escape($entry.Key) + '=.*$'
-              if ($prefBody -match $pattern) { $prefBody = [regex]::Replace($prefBody,$pattern,($entry.Key + '=' + $entry.Value)) }
-              else { $prefBody = $prefBody.TrimEnd() + "`r`n" + $entry.Key + '=' + $entry.Value + "`r`n" }
+              if ($prefBody -match $pattern) {
+                $prefBody = [regex]::Replace($prefBody, $pattern, ($entry.Key + '=' + $entry.Value))
+              } else {
+                $prefBody = $prefBody.TrimEnd() + "`r`n" + $entry.Key + '=' + $entry.Value + "`r`n"
+              }
             }
-            $ini = $ini.Substring(0,$prefMatch.Groups[1].Index) + $prefBody + $ini.Substring($prefMatch.Groups[1].Index + $prefMatch.Groups[1].Length)
+            $ini = $ini.Substring(0, $prefMatch.Groups[1].Index) + $prefBody + $ini.Substring($prefMatch.Groups[1].Index + $prefMatch.Groups[1].Length)
           } else {
             $ini = $ini.TrimEnd() + "`r`n`r`n[Preferences]`r`n" + (($settings.GetEnumerator() | ForEach-Object { $_.Key + '=' + $_.Value }) -join "`r`n") + "`r`n"
           }
           Set-Content -LiteralPath $qbConfig -Value $ini -Encoding UTF8
+          Write-Host "Configuração WebUI/LegalNotice gravada em: $qbConfig"
 
-          # Se uma execução anterior deixou o qBittorrent oculto, encerra somente
-          # as instâncias sem janela visível. Uma instância já visível é reutilizada.
-          $running = @(Get-Process -Name "qbittorrent" -ErrorAction SilentlyContinue)
-          $visible = @()
-          $hidden = @()
-
-          foreach ($proc in $running) {
-            try { $proc.Refresh() } catch { }
-            if ($proc.MainWindowHandle -ne 0) {
-              $visible += $proc
-            } else {
-              $hidden += $proc
-            }
+          $paths = @(
+            "C:\Program Files\qBittorrent\qbittorrent.exe",
+            "C:\Program Files (x86)\qBittorrent\qbittorrent.exe"
+          )
+          $qb = $paths | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $qb) {
+            $cmd = Get-Command qbittorrent -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cmd) { $qb = $cmd.Source }
+          }
+          if (-not $qb -or -not (Test-Path -LiteralPath $qb)) {
+            throw "qBittorrent não foi encontrado nos caminhos esperados nem no PATH."
           }
 
-          if ($visible.Count -gt 0) {
-            Write-Host "qBittorrent já possui uma janela visível; tentando trazê-la para frente."
+          Write-Host "Abrindo qBittorrent com janela normal: $qb"
+          $workingDirectory = Split-Path -Parent $qb
+          $started = Start-Process -FilePath $qb -WorkingDirectory $workingDirectory -WindowStyle Normal -PassThru
+          Start-Sleep -Seconds 5
+          $check = Get-Process -Name "qbittorrent" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $check) { throw "O qBittorrent foi chamado, mas o processo encerrou antes de abrir." }
+          try {
+            $check.Refresh()
+            Write-Host "qBittorrent ativo. PID: $($check.Id); MainWindowHandle: $($check.MainWindowHandle)"
+            $shell = New-Object -ComObject WScript.Shell
+            [void]$shell.AppActivate("qBittorrent")
+          } catch {
+            Write-Warning "Não foi possível ativar a janela do qBittorrent: $($_.Exception.Message)"
+          }
+
+          # Diagnóstico/espera. O monitor seguinte também continuará tentando a API,
+          # portanto a indisponibilidade temporária não impede seu início.
+          $api = "http://127.0.0.1:8080/api/v2/app/version"
+          $apiReady = $false
+          for ($i = 0; $i -lt 90; $i++) {
             try {
-              $shell = New-Object -ComObject WScript.Shell
-              [void]$shell.AppActivate("qBittorrent")
+              $version = Invoke-RestMethod -Uri $api -Method Get -TimeoutSec 3
+              Write-Host "WebUI/API qBittorrent disponível. Versão: $version"
+              $apiReady = $true
+              break
             } catch {
-              Write-Warning "Não foi possível ativar a janela existente: $($_.Exception.Message)"
+              if (($i + 1) % 15 -eq 0) { Write-Host "Aguardando WebUI do qBittorrent ($($i + 1)/90): $($_.Exception.Message)" }
+              Start-Sleep -Seconds 1
             }
           }
-          else {
-            if ($hidden.Count -gt 0) {
-              Write-Warning "Encontrada(s) $($hidden.Count) instância(s) sem janela visível; encerrando para evitar que bloqueiem a nova abertura."
-              foreach ($proc in $hidden) {
-                try { Stop-Process -Id $proc.Id -Force -ErrorAction Stop } catch {
-                  Write-Warning "Não foi possível encerrar PID $($proc.Id): $($_.Exception.Message)"
-                }
-              }
-              Start-Sleep -Seconds 2
-            }
-
-            $paths = @(
-              "C:\Program Files\qBittorrent\qbittorrent.exe",
-              "C:\Program Files (x86)\qBittorrent\qbittorrent.exe"
-            )
-
-            $qb = $paths | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-
-            if (-not $qb) {
-              $cmd = Get-Command qbittorrent -ErrorAction SilentlyContinue | Select-Object -First 1
-              if ($cmd) { $qb = $cmd.Source }
-            }
-
-            if (-not $qb -or -not (Test-Path -LiteralPath $qb)) {
-              throw "qBittorrent não foi encontrado nos caminhos esperados nem no PATH."
-            }
-
-            Write-Host "Abrindo qBittorrent com janela normal: $qb"
-            $workingDirectory = Split-Path -Parent $qb
-            $started = Start-Process -FilePath $qb -WorkingDirectory $workingDirectory -WindowStyle Normal -PassThru
-            Start-Sleep -Seconds 5
-
-            $check = Get-Process -Name "qbittorrent" -ErrorAction SilentlyContinue | Select-Object -First 1
-            if (-not $check) {
-              throw "O qBittorrent foi chamado, mas o processo encerrou antes de abrir."
-            }
-
-            try {
-              $check.Refresh()
-              Write-Host "qBittorrent ativo. PID: $($check.Id); MainWindowHandle: $($check.MainWindowHandle)"
-              $shell = New-Object -ComObject WScript.Shell
-              [void]$shell.AppActivate("qBittorrent")
-            } catch {
-              Write-Warning "O processo está ativo, mas não foi possível confirmar/ativar a janela: $($_.Exception.Message)"
-            }
+          if (-not $apiReady) {
+            Write-Warning "WebUI ainda não respondeu após 90 segundos; o monitor será iniciado mesmo assim e continuará tentando."
+            Get-Process -Name "qbittorrent" -ErrorAction SilentlyContinue | Select-Object Id, MainWindowTitle | Format-Table | Out-String | Write-Host
+            Get-NetTCPConnection -LocalPort 8080 -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String | Write-Host
+            Select-String -Path $qbConfig -Pattern '^\[LegalNotice\]','^Accepted=','^WebUI\\' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.Line }
           }
 
           Write-Host "Verificação de inicialização do qBittorrent concluída."
@@ -350,24 +370,10 @@ jobs:
           if (-not (Test-Path -LiteralPath $progressPath)) { throw "Não encontrei .\scripts\progresso.ps1 no repositório." }
 
           if ([string]::IsNullOrWhiteSpace($env:TELEGRAM_BOT_TOKEN) -or [string]::IsNullOrWhiteSpace($env:TELEGRAM_CHAT_ID)) {
-            throw "Acompanhamento Telegram não iniciado: TELEGRAM_BOT_TOKEN ou telegram_chat_id ausente."
+            throw "Acompanhamento Telegram não iniciado: TELEGRAM_BOT_TOKEN ou TELEGRAM_CHAT_ID ausente."
           }
 
           New-Item -ItemType Directory -Force -Path "C:\CloudSync\logs" | Out-Null
-          $api = "http://127.0.0.1:8080/api/v2/torrents/info"
-          $apiReady = $false
-          for ($i = 0; $i -lt 45; $i++) {
-            try {
-              $null = Invoke-RestMethod -Uri $api -Method Get -TimeoutSec 3
-              $apiReady = $true
-              break
-            } catch {
-              Write-Host "Aguardando API do qBittorrent ($($i + 1)/45): $($_.Exception.Message)"
-              Start-Sleep -Seconds 1
-            }
-          }
-          if (-not $apiReady) { throw "A API do qBittorrent não ficou disponível; o monitor não será iniciado." }
-
           $progressOut = "C:\CloudSync\logs\progresso-stdout.log"
           $progressErr = "C:\CloudSync\logs\progresso-stderr.log"
           $pwsh = Join-Path $PSHOME "pwsh.exe"
@@ -379,7 +385,7 @@ jobs:
             if (Test-Path -LiteralPath $progressErr) { Get-Content -LiteralPath $progressErr -Tail 40 }
             throw "O monitor de progresso encerrou na inicialização (código $($progressProc.ExitCode))."
           }
-          Write-Host "Monitor de progresso Telegram ativo antes do Magnet. PID: $($progressProc.Id)"
+          Write-Host "Monitor de progresso Telegram ativo antes do Magnet. PID: $($progressProc.Id). A API será consultada continuamente pelo próprio monitor."
 
       - name: Add Magnet to qBittorrent in sequential mode
         id: add_magnet
