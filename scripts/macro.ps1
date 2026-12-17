@@ -11,6 +11,7 @@ $failFile = Join-Path $logDir 'megasync-configured.fail'
 
 # Mantém o estado da seleção durante as tentativas de recuperação do mesmo processo.
 $script:downloadsFolderSelectionCompleted = $false
+$script:megaDeviceNameAdjusted = $false
 
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
@@ -442,6 +443,46 @@ function Set-EditValue($Edit, [string]$Value) {
         [System.Windows.Forms.SendKeys]::SendWait('^v')
         return $true
     } catch { return $false }
+}
+
+function Adjust-MegaDeviceName {
+    if ($script:megaDeviceNameAdjusted) {
+        Write-Log 'Nome do dispositivo já foi ajustado nesta execução; não repetindo Backspace.'
+        return $true
+    }
+
+    Write-Log 'Aguardando 5 segundos antes de ajustar o nome do dispositivo MEGA.'
+    Start-Sleep -Seconds 5
+
+    $root = Get-MegaAutomationWindow
+    if (-not $root) {
+        Write-Log 'FALHA: janela do MEGA não disponível para ajustar o nome do dispositivo.'
+        return $false
+    }
+
+    $edits = @(Find-ElementsByType $root ([System.Windows.Automation.ControlType]::Edit))
+    if ($edits.Count -eq 0) {
+        Write-Log 'FALHA: campo Device name não foi exposto pela UI Automation; Next não será enviado.'
+        Dump-MegaControls
+        return $false
+    }
+
+    try {
+        [void](Focus-MegaWindow)
+        $edits[0].SetFocus()
+        Start-Sleep -Milliseconds 250
+        [System.Windows.Forms.SendKeys]::SendWait('{END}')
+        for ($i = 0; $i -lt 5; $i++) {
+            [System.Windows.Forms.SendKeys]::SendWait('{BACKSPACE}')
+        }
+        Start-Sleep -Milliseconds 250
+        $script:megaDeviceNameAdjusted = $true
+        Write-Log 'Cinco caracteres removidos do final do nome do dispositivo usando Backspace.'
+        return $true
+    } catch {
+        Write-Log "FALHA ao ajustar o nome do dispositivo: $($_.Exception.Message)"
+        return $false
+    }
 }
 
 function Wait-ForRoot([int]$Seconds = 60) {
@@ -1184,6 +1225,7 @@ function Complete-InitialSetupWizard {
                 return $false
             }
 
+            if (-not (Adjust-MegaDeviceName)) { return $false }
             if (-not (Click-ButtonOnce $buttonPatternsNext 'Next 1 - Device name' 20)) { return $false }
             Start-Sleep -Milliseconds 400
             $root = Get-MegaAutomationWindow
