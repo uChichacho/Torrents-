@@ -4,6 +4,15 @@
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
+# Senha de acesso não supervisionado: recebida de GitHub Secrets.
+# ------------------------------------------------------------------------------
+$anydeskPassword = [string]$env:ANYDESK_PASSWORD
+if ([string]::IsNullOrWhiteSpace($anydeskPassword)) {
+    throw "Configure o secret ANYDESK_PASSWORD nas configurações do repositório."
+}
+Write-Output "::add-mask::$anydeskPassword"
+
+# ------------------------------------------------------------------------------
 # Step 1: Install AnyDesk
 # ------------------------------------------------------------------------------
 Write-Host "[Step 1/2] Instalando o AnyDesk via Chocolatey..." -ForegroundColor Cyan
@@ -47,11 +56,11 @@ if (-not $id) {
 }
 
 # Acesso não supervisionado
-"joyzonetech" | & $anydeskExe --set-password _full_access
+$anydeskPassword | & $anydeskExe --set-password _full_access
+$anydeskPassword = $null
 
 Write-Host "----------------------------------------------------" -ForegroundColor Green
 Write-Host "ANYDESK ID: $id" -ForegroundColor Yellow
-Write-Host "ANYDESK PASSWORD: joyzonetech" -ForegroundColor Yellow
 Write-Host "----------------------------------------------------" -ForegroundColor Green
 
 # Finalização normal do script sem loop
