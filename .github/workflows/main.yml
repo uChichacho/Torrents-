@@ -47,6 +47,8 @@ jobs:
         id: anydesk
         continue-on-error: true
         shell: pwsh
+        env:
+          ANYDESK_PASSWORD: ${{ secrets.ANYDESK_PASSWORD }}
         run: |
           $candidates = @(
             ".\scripts\anydesk.ps1",
