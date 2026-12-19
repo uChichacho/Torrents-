@@ -56,7 +56,7 @@ if (-not $id) {
 }
 
 # Acesso não supervisionado
-$anydeskPassword | & $anydeskExe --set-password _full_access
+$anydeskPassword | & $anydeskExe --set-password _unattended_access
 $anydeskPassword = $null
 
 Write-Host "----------------------------------------------------" -ForegroundColor Green
